@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+
+from cam_test_fixture import run_cli
 
 SOURCE = Path(__file__).resolve().parents[1] / 'codex_account_manager.py'
 spec = importlib.util.spec_from_file_location('cam_impl', SOURCE)
@@ -27,6 +28,7 @@ class BackupRestoreTests(unittest.TestCase):
         self.codex.mkdir()
         (self.codex / 'config.toml').write_text('cli_auth_credentials_store = "keyring"\nmodel = "test"\n')
         self.env = {**os.environ, 'CAM_CODEX_HOME': str(self.codex), 'CAM_HOME': str(self.manager)}
+        self.env.pop('CODEX_SQLITE_HOME', None)
         self.zip = self.base / 'backup.zip'
         self.sessions = self.codex / 'sessions/2026/10/31'
         self.sessions.mkdir(parents=True)
@@ -38,7 +40,7 @@ class BackupRestoreTests(unittest.TestCase):
         (self.manager / 'active.json').write_text('{"active":"test"}')
 
     def cmd(self, *args, success=True):
-        r = subprocess.run([sys.executable, str(SOURCE), *args], env=self.env, capture_output=True, text=True)
+        r = run_cli(SOURCE, args, self.env)
         if success:
             self.assertEqual(r.returncode, 0, r.stderr + '\n' + r.stdout)
         return r

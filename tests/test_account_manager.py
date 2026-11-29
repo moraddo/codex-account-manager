@@ -2,10 +2,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from cam_test_fixture import run_cli
 
 SOURCE = Path(__file__).resolve().parents[1] / 'codex_account_manager.py'
 spec = importlib.util.spec_from_file_location('cxa', SOURCE)
@@ -32,7 +35,10 @@ class SecureCliTests(unittest.TestCase):
         self.mock.chmod(0o755)
         self.log = self.root / 'log.jsonl'
         self.env = {**os.environ, 'CAM_CODEX_HOME': str(self.codex_home), 'CAM_HOME': str(self.cxa_home),
-                    'PATH': f'{self.bin}:{os.environ.get("PATH", "")}', 'TEST_LOG': str(self.log)}
+                    'PATH': f'{self.bin}:{os.environ.get("PATH", "")}', 'TEST_LOG': str(self.log),
+                    'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/mock-user-bus',
+                    'TEST_KEYRING_HOMES': str(self.root / 'keyring-homes.json')}
+        self.env.pop('CODEX_SQLITE_HOME', None)
 
         # Fake Secret Service for offline integration tests. Real credentials
         # never leave the user's system; this mock uses a dummy token only.
@@ -60,6 +66,20 @@ sys.exit(2)
         self.env['TEST_SECRET_DB'] = str(self.secret_db)
         with self.mock.open('a') as f:
             f.write('''
+args = sys.argv[1:]
+if args == ['--help'] and os.environ.get('TEST_NO_DAEMON_SUPPORTED'):
+    print('      --no-daemon  Run without the shared background server')
+keyring_homes = pathlib.Path(os.environ['TEST_KEYRING_HOMES'])
+homes = json.loads(keyring_homes.read_text()) if keyring_homes.exists() else []
+home = os.environ['CODEX_HOME']
+if args in (["login"], ["login", "--device-auth"]):
+    if os.environ.get('TEST_WRITE_FAILURE'):
+        sys.exit(1)
+    if home not in homes:
+        keyring_homes.write_text(json.dumps(homes + [home]))
+if args == ["login", "status"] and os.environ.get('TEST_AUTH_STATUS_ERROR'):
+    print(os.environ['TEST_AUTH_STATUS_ERROR'], file=sys.stderr)
+    sys.exit(1)
 if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["login", "status"]:
     mode = "keyring" if any("keyring" in a for a in sys.argv) else "file"
     if len(sys.argv) == 3 and sys.argv[1:] == ["login", "status"]:
@@ -68,6 +88,44 @@ if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["l
     if mode == "keyring" and (os.environ.get("TEST_KEYRING_VERIFY_FAIL") or not pathlib.Path(os.environ["TEST_SECRET_DB"]).exists()): sys.exit(1)
     if mode == "file" and not (pathlib.Path(os.environ["CODEX_HOME"]) / "auth.json").exists(): sys.exit(1)
 ''' )
+
+        self.busctl = self.bin / 'busctl'
+        self.busctl.write_text('''#!/usr/bin/env python3
+import hashlib, json, os, pathlib, sys
+
+args = [arg for arg in sys.argv[1:] if not arg.startswith('--')]
+base = '/org/freedesktop/secrets/collection/'
+default = base + 'login'
+collection = base + os.environ.get('TEST_KEYRING_COLLECTION', 'login')
+locked = os.environ.get('TEST_KEYRING_LOCKED') == '1'
+if args[0] == 'get-property':
+    prop = args[-1]
+    result = {'Collections': ('ao', list(dict.fromkeys([default, collection]))),
+              'Locked': ('b', locked and args[2] == collection)}[prop]
+else:
+    method = args[4]
+    if method == 'NameHasOwner' and os.environ.get('TEST_DBUS_UNAVAILABLE'):
+        sys.exit(1)
+    if method == 'SearchItems':
+        attributes = dict(zip(args[7::2], args[8::2]))
+        homes_file = pathlib.Path(os.environ['TEST_KEYRING_HOMES'])
+        homes = json.loads(homes_file.read_text()) if homes_file.exists() else []
+        if not os.environ.get('TEST_ENFORCE_AUTH') or pathlib.Path(os.environ['TEST_SECRET_DB']).exists():
+            homes.append(os.environ['CAM_CODEX_HOME'])
+        key = attributes.get('username')
+        found = any(key == 'cli|' + hashlib.sha256(str(pathlib.Path(home).resolve()).encode()).hexdigest()[:16]
+                    for home in homes)
+        if os.environ.get('TEST_KEYRING_MISSING'):
+            found = False
+        items = [collection + '/1'] if found else []
+        result = ('aoao', [[], items] if locked else [items, []])
+    else:
+        result = {'NameHasOwner': ('b', [not os.environ.get('TEST_PROVIDER_MISSING')]),
+                  'ListActivatableNames': ('as', [[]]), 'GetNameOwner': ('s', [':1.17']),
+                  'GetConnectionUnixProcessID': ('u', [os.getpid()]), 'ReadAlias': ('o', [default])}[method]
+print(json.dumps({'type': result[0], 'data': result[1]}))
+''')
+        self.busctl.chmod(0o755)
 
     def create_file_auth(self):
         path = self.codex_home / 'auth.json'
@@ -153,7 +211,7 @@ if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["l
         self.assertTrue(source.exists())
 
     def cmd(self, *args, success=True):
-        result = subprocess.run([sys.executable, str(SOURCE), *args], env=self.env, text=True, capture_output=True)
+        result = run_cli(SOURCE, args, self.env)
         if success:
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         return result
@@ -175,6 +233,20 @@ if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["l
             output = subprocess.run([str(executable), '--help'], text=True, capture_output=True)
             self.assertEqual(output.returncode, 0, output.stderr)
             self.assertIn('Codex multi-account', output.stdout)
+
+    def test_help_lists_commands_and_supports_command_help(self):
+        overview = self.cmd('--help').stdout
+        self.assertEqual(self.cmd('help').stdout, overview)
+        commands = ('init', 'migrate-auth', 'import-current', 'add', 'relogin', 'switch', 'remove',
+                    'list', 'doctor', 'keyring', 'run', 'resume', 'backup', 'restore', 'help')
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertRegex(overview, rf'(?m)^\s+{re.escape(command)}\s+\S')
+        login_help = self.cmd('help', 'relogin').stdout
+        self.assertEqual(login_help, self.cmd('relogin', '--help').stdout)
+        self.assertIn('--device-auth', login_help)
+        self.assertIn('headless', login_help)
+        self.assertFalse(self.cxa_home.exists())
 
     def test_previous_secure_install_keeps_storage_location(self):
         # Prior secure CLI used this root. Rebranding must not break logins.
@@ -222,6 +294,116 @@ if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["l
         self.cmd('run')
         self.assertEqual(self.events()[-1]['home'], str(second))
         self.assertFalse(any(self.cxa_home.rglob('auth.json')))
+
+    def test_device_auth_relogin_targets_the_named_profile(self):
+        self.cmd('init')
+        self.cmd('add', 'remote', '--device-auth')
+        self.assertEqual(self.events()[0]['cmd'], ['login', '--device-auth'])
+        self.cmd('add', 'local')
+        self.cmd('relogin', 'remote', '--device-auth')
+        self.assertEqual(self.events()[-2]['cmd'], ['login', '--device-auth'])
+        self.assertEqual(self.events()[-1]['home'], str(self.cxa_home / 'accounts' / 'remote'))
+        self.assertEqual(self.cmd('list').stdout.splitlines(), ['  remote', '* local'])
+
+    def test_locked_keyring_blocks_credential_commands_without_a_terminal(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.cmd('add', 'second')
+        before = self.events()
+        self.env['TEST_KEYRING_LOCKED'] = '1'
+        for args in (('switch', 'first'), ('run',), ('resume',), ('add', 'new'),
+                     ('relogin', 'first', '--device-auth'), ('import-current', 'original'),
+                     ('remove', 'first', '--forget-login'), ('keyring', 'unlock')):
+            with self.subTest(args=args):
+                result = self.cmd(*args, success=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('Keyring is locked', result.stderr)
+                self.assertIn('ssh -t', result.stderr)
+        self.assertEqual(self.events(), before)
+        self.assertEqual(self.cmd('list').stdout.splitlines(), ['  first', '* second'])
+
+    def test_switch_checks_credentials_without_starting_oauth(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.cmd('add', 'second')
+        before = len(self.events())
+        self.cmd('switch', 'first')
+        self.assertEqual([event['cmd'] for event in self.events()[before:]], [['login', 'status']])
+
+    def test_local_launches_bypass_stale_codex_daemon(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_NO_DAEMON_SUPPORTED'] = '1'
+        for args, expected in (
+            (('run',), ['--no-daemon']),
+            (('resume', '--last'), ['--no-daemon', 'resume', '--last']),
+            (('run', '--', '--remote'), ['--no-daemon', '--', '--remote']),
+        ):
+            with self.subTest(args=args):
+                self.cmd(*args)
+                self.assertEqual(self.events()[-1]['cmd'], expected)
+                self.assertEqual(self.events()[-1]['home'], str(self.cxa_home / 'accounts' / 'first'))
+
+    def test_launch_preserves_explicit_remote_and_daemon_arguments(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_NO_DAEMON_SUPPORTED'] = '1'
+        for args in (('run', '--remote=unix://'), ('run', '--no-daemon'),
+                     ('run', 'app-server', 'daemon', 'version'), ('run', 'remote-control', 'status')):
+            with self.subTest(args=args):
+                self.cmd(*args)
+                self.assertEqual(self.events()[-1]['cmd'], list(args[1:]))
+
+    def test_missing_provider_and_session_are_reported_separately(self):
+        self.cmd('init')
+        for flag, expected in (('TEST_DBUS_UNAVAILABLE', 'D-Bus user session unavailable'),
+                               ('TEST_PROVIDER_MISSING', 'Secret Service unavailable')):
+            with self.subTest(flag=flag):
+                self.env[flag] = '1'
+                result = self.cmd('add', 'first', success=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+                self.env.pop(flag)
+        self.assertEqual(self.events(), [])
+
+    def test_missing_expired_invalid_and_read_failure_do_not_trigger_oauth(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_KEYRING_MISSING'] = '1'
+        self.assertIn('is missing', self.cmd('switch', 'first', success=False).stderr)
+        self.env.pop('TEST_KEYRING_MISSING')
+        added_commands = len(self.events())
+        for message, expected in (
+            ('OAuth refresh token expired', 'is expired'),
+            ('failed to deserialize CLI auth from keyring', 'is invalid'),
+            ('failed to load CLI auth from keyring: denied\nNot logged in', 'could not read credentials'),
+        ):
+            with self.subTest(message=message):
+                self.env['TEST_AUTH_STATUS_ERROR'] = message
+                result = self.cmd('run', success=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(expected, result.stderr)
+        result = self.cmd('relogin', 'first', '--device-auth', success=False)
+        self.assertIn('could not read credentials', result.stderr)
+        self.assertTrue(all(event['cmd'] == ['login', 'status'] for event in self.events()[added_commands:]))
+
+    def test_login_write_failure_does_not_activate_profile(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_WRITE_FAILURE'] = '1'
+        result = self.cmd('add', 'second', '--device-auth', success=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('Codex sign-in failed', result.stderr)
+        self.assertIn('* first', self.cmd('list').stdout)
+
+    def test_keyring_status_uses_item_collection_instead_of_default(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_KEYRING_COLLECTION'] = 'work'
+        output = self.cmd('keyring', 'status').stdout
+        self.assertIn('Default collection: /org/freedesktop/secrets/collection/login', output)
+        self.assertIn('Relevant collection: /org/freedesktop/secrets/collection/work', output)
+        self.assertIn('Stored Codex credentials: readable', output)
 
     def test_switch_without_name_rotates_in_registration_order_and_wraps(self):
         self.cmd('init')
@@ -367,7 +549,7 @@ if os.environ.get("TEST_ENFORCE_AUTH") and sys.argv[1:] and sys.argv[-2:] == ["l
         self.assertEqual(self.events()[-1]['home'], str(self.codex_home))
         commands = [x['cmd'] for x in self.events()]
         self.assertEqual(commands.count(['login']), 0)
-        self.assertEqual(commands.count(['login', 'status']), 2)
+        self.assertEqual(commands.count(['login', 'status']), 3)  # Two imports and the run preflight.
         self.assertNotIn(['logout'], commands)
         self.assertIn('correct', self.cmd('list').stdout)
         self.assertNotIn('typo', self.cmd('list').stdout)

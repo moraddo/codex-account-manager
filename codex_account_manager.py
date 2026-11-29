@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fcntl
+import getpass
 import hashlib
 import json
 import os
@@ -21,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from typing import NamedTuple
+import warnings
 
 LABEL = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 # Only data that is safe to share between profile homes. No auth/MCP token files.
@@ -33,6 +36,219 @@ ORDER_FILE = "account-order.json"  # Registration order; no credentials
 
 class CxaError(Exception):
     pass
+
+
+class KeyringEntry(NamedTuple):
+    collection: str
+    collection_locked: bool
+    item_locked: bool
+    present: bool
+
+    @property
+    def locked(self) -> bool:
+        return self.collection_locked or self.item_locked
+
+
+class LinuxKeyring:
+    """Inspect Secret Service metadata without requesting or displaying secrets."""
+
+    NAME = "org.freedesktop.secrets"
+    PATH = "/org/freedesktop/secrets"
+    API = "org.freedesktop.Secret"
+    BUS = "org.freedesktop.DBus"
+    GNOME_HELPER = """
+import dbus
+import os
+import sys
+
+try:
+    bus = dbus.bus.BusConnection(os.environ['DBUS_SESSION_BUS_ADDRESS'])
+    service = bus.get_object(sys.argv[1], '/org/freedesktop/secrets', introspect=False)
+    _, session = service.OpenSession('plain', dbus.String('', variant_level=1),
+                                     dbus_interface='org.freedesktop.Secret.Service', timeout=5)
+    secret = dbus.Struct((session, dbus.ByteArray(b''), dbus.ByteArray(sys.stdin.buffer.read()),
+                          dbus.String('text/plain')), signature='oayays')
+    service.UnlockWithMasterPassword(dbus.ObjectPath(sys.argv[2]), secret, timeout=10,
+        dbus_interface='org.gnome.keyring.InternalUnsupportedGuiltRiddenInterface')
+except dbus.DBusException as exc:
+    sys.exit(2 if exc.get_dbus_name() in ('org.gnome.keyring.Error.Denied',
+                                         'org.freedesktop.Secret.Error.IsLocked') else 1)
+"""
+
+    def __init__(self, env: dict[str, str], *, activate: bool = True):
+        self.env = dict(env)
+        self.busctl = shutil.which("busctl")
+        if self.busctl is None:
+            raise CxaError("Secret Service check needs busctl (Ubuntu package: systemd).")
+        if not self.env.get("DBUS_SESSION_BUS_ADDRESS"):
+            runtime_dir = self.env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+            bus_socket = Path(runtime_dir) / "bus"
+            if not bus_socket.is_socket():
+                raise CxaError("D-Bus user session unavailable. Connect as the keyring owner with a user session.")
+            self.env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_socket}"
+
+        try:
+            running = self._bus_call("NameHasOwner", "s", self.NAME, expect="b")[0]
+        except CxaError as exc:
+            raise CxaError("D-Bus user session unavailable. Check the session bus and run 'cam keyring doctor'.") from exc
+        if not running:
+            activatable = self.NAME in self._bus_call("ListActivatableNames", expect="as")
+            if not activate or not activatable:
+                detail = "installed but stopped" if activatable else "no provider installed on this session bus"
+                raise CxaError(f"Secret Service unavailable ({detail}). Check 'cam keyring doctor'.")
+            try:
+                self._call("call", self.NAME, self.PATH, f"{self.API}.Service", "ReadAlias", "s", "default",
+                           expect="o", activate=True)
+            except CxaError as exc:
+                raise CxaError("Secret Service provider could not start on this D-Bus session.") from exc
+        self.owner = self._bus_call("GetNameOwner", "s", self.NAME, expect="s")[0]
+        pid = self._bus_call("GetConnectionUnixProcessID", "s", self.owner, expect="u")[0]
+        try:
+            self.provider = Path(os.readlink(f"/proc/{pid}/exe")).name.removesuffix(" (deleted)")
+        except OSError:
+            self.provider = "unknown"
+
+    def _call(self, *args: str, expect: str, activate: bool = False) -> list:
+        try:
+            result = subprocess.run(
+                [self.busctl, "--user", "--json=short", "--timeout=5s",
+                 f"--auto-start={'yes' if activate else 'no'}", "--allow-interactive-authorization=no", *args],
+                env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=7,
+            )
+            if result.returncode == 0:
+                reply = json.loads(result.stdout)
+                if reply["type"] == expect:
+                    data = reply["data"]
+                    if isinstance(data, list):
+                        return data
+                    if args[0] == "get-property" and expect == "b" and isinstance(data, bool):
+                        return [data]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            pass
+        operation = args[4] if args[0] == "call" else args[-1]
+        raise CxaError(f"Secret Service request failed ({operation}). Check the D-Bus user session and provider.")
+
+    def _bus_call(self, method: str, *args: str, expect: str) -> list:
+        return self._call("call", self.BUS, "/org/freedesktop/DBus", self.BUS, method, *args, expect=expect)
+
+    def _service_call(self, method: str, *args: str, expect: str) -> list:
+        return self._call("call", self.owner, self.PATH, f"{self.API}.Service", method, *args, expect=expect)
+
+    def _property(self, path: str, interface: str, name: str, *, expect: str) -> list:
+        return self._call("get-property", self.owner, path, f"{self.API}.{interface}", name, expect=expect)
+
+    def default_collection(self) -> str:
+        return self._service_call("ReadAlias", "s", "default", expect="o")[0]
+
+    def _search(self, attributes: list[str]) -> list[tuple[str, bool]]:
+        unlocked, locked = self._service_call("SearchItems", "a{ss}", str(len(attributes) // 2),
+                                              *attributes, expect="aoao")
+        return [(item, False) for item in unlocked] + [(item, True) for item in locked]
+
+    def inspect(self, attributes: list[str], *, migration: bool = False,
+                allow_no_collection: bool = False) -> KeyringEntry:
+        default = self.default_collection()
+        collections = self._property(self.PATH, "Service", "Collections", expect="ao")
+
+        def collection_of(item: str) -> str:
+            parent = item.rpartition("/")[0]
+            if parent in collections:
+                return parent
+            for collection in collections:
+                if item in self._property(collection, "Collection", "Items", expect="ao"):
+                    return collection
+            raise CxaError("Cannot identify the collection of a matching Codex keyring item.")
+
+        # keyring-rs searches all collections for the explicit default target,
+        # then falls back to legacy entries in the collection behind the alias.
+        matches = self._search(attributes if migration else attributes + ["target", "default"])
+        if not matches and not migration:
+            legacy = self._search(attributes)
+            matches = [(item, locked) for item, locked in legacy if collection_of(item) == default]
+            if legacy and not matches:
+                raise CxaError("A legacy Codex item is outside the default collection. Check the default "
+                               "collection in your Secret Service provider before signing in.")
+        if len(matches) > 1:
+            raise CxaError("Multiple keyring items match this Codex profile. Run 'cam keyring doctor'.")
+        if matches:
+            item, item_locked = matches[0]
+            collection = collection_of(item)
+        else:
+            collection, item_locked = default, False
+        if collection == "/":
+            if allow_no_collection:
+                return KeyringEntry(collection, False, False, False)
+            raise CxaError("Secret Service has no default collection for Codex. Select an existing default "
+                           "collection in your keyring provider and retry.")
+        collection_locked = self._property(collection, "Collection", "Locked", expect="b")[0]
+        return KeyringEntry(collection, collection_locked, item_locked, bool(matches))
+
+    def _gnome_python(self) -> str:
+        if self.provider != "gnome-keyring-daemon":
+            raise CxaError("Unlock this collection using your Secret Service provider, then retry.")
+        if not self.env["DBUS_SESSION_BUS_ADDRESS"].startswith("unix:") or ";" in self.env["DBUS_SESSION_BUS_ADDRESS"]:
+            raise CxaError("GNOME Keyring password unlock requires a local Unix D-Bus session.")
+        if self._bus_call("GetConnectionUnixUser", "s", self.owner, expect="u")[0] != os.getuid():
+            raise CxaError("Open an SSH session as the Secret Service owner to unlock this collection.")
+        try:
+            check = subprocess.run(["/usr/bin/python3", "-I", "-c", "import dbus"], env=self.env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            if check.returncode == 0:
+                return "/usr/bin/python3"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise CxaError("GNOME Keyring unlock needs the system python3-dbus package. Install it and retry.")
+
+    def _unlock_collection(self, python: str, collection: str, password: str) -> int:
+        try:
+            result = subprocess.run([python, "-I", "-c", self.GNOME_HELPER, self.owner, collection],
+                                    input=password.encode("utf-8"), env=self.env, timeout=18,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            raise CxaError("Could not send the unlock request to GNOME Keyring.") from exc
+        return result.returncode
+
+    def prepare(self, attributes: list[str], *, migration: bool = False,
+                allow_no_collection: bool = False, profile: str | None = None) -> KeyringEntry:
+        def inspect() -> KeyringEntry:
+            return self.inspect(attributes, migration=migration, allow_no_collection=allow_no_collection)
+
+        entry = inspect()
+        if not entry.locked:
+            return entry
+        if not sys.stdin.isatty():
+            next_step = (f"Run 'cam keyring unlock {profile}' there, then retry."
+                         if profile else "Retry there to unlock the keyring.")
+            raise CxaError(f"Keyring is locked. Open an interactive SSH session (ssh -t). {next_step}")
+        python = self._gnome_python()
+        collection = entry.collection
+        print("Keyring is locked.", file=sys.stderr, flush=True)
+        for attempt in range(3):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    password = getpass.getpass("Keyring password: ")
+            except (EOFError, KeyboardInterrupt):
+                print("Keyring unlock cancelled.", file=sys.stderr)
+                raise KeyboardInterrupt from None
+            except getpass.GetPassWarning as exc:
+                raise CxaError("Could not disable password echo. Run 'cam keyring unlock' from a terminal.") from exc
+            try:
+                result = self._unlock_collection(python, collection, password)
+            finally:
+                del password
+            entry = inspect()
+            if entry.collection != collection:
+                raise CxaError("The relevant keyring collection changed during unlock. Retry the operation.")
+            if not entry.locked:
+                print("Keyring unlocked successfully.", file=sys.stderr, flush=True)
+                return entry
+            if result != 2:
+                raise CxaError("GNOME Keyring did not unlock the credential. Run 'cam keyring doctor'.")
+            if attempt < 2:
+                print("Keyring password was rejected. Try again.", file=sys.stderr, flush=True)
+        raise CxaError("Keyring remains locked after three password attempts.")
 
 
 def root_home() -> Path:
@@ -130,21 +346,22 @@ def _configure_keyring() -> None:
 
 
 
-def _auth_environment() -> dict[str, str]:
+def _auth_environment(home: Path | None = None) -> dict[str, str]:
     """Ensure authentication checks cannot succeed via an injected API key."""
     env = dict(os.environ)
-    env["CODEX_HOME"] = str(root_home())
+    env["CODEX_HOME"] = str(root_home() if home is None else home)
     env["CODEX_SQLITE_HOME"] = str(shared_sqlite_home())
-    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME_OVERRIDE"):
+    for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_HOME_OVERRIDE", "CODEX_ACCESS_TOKEN",
+                "OPENAI_IDENTITY_TOKEN", "OPENAI_IDENTITY_TOKEN_FILE"):
         env.pop(key, None)
     return env
 
 
-def _codex_auth_status(mode: str) -> bool:
+def _codex_auth_status(mode: str, env: dict[str, str]) -> bool:
     try:
         result = subprocess.run(
             [codex(), "-c", f'{CONF_KEY}="{mode}"', "login", "status"],
-            env=_auth_environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=25,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -152,22 +369,27 @@ def _codex_auth_status(mode: str) -> bool:
     return result.returncode == 0
 
 
-def _keyring_account_key() -> str:
-    # Codex key: sha256(canonical CODEX_HOME path)[:16], prefixed by 'cli|'.
-    digest = hashlib.sha256(str(root_home().resolve()).encode("utf-8")).hexdigest()[:16]
-    return "cli|" + digest
+def _keyring_attributes(home: Path, backend: str = "direct") -> list[str]:
+    # Both Codex backends derive their identities from the canonical CODEX_HOME.
+    digest = hashlib.sha256(str(home.resolve()).encode("utf-8")).hexdigest()[:16]
+    service, prefix = ("codex", "secrets|") if backend == "secrets" else ("Codex Auth", "cli|")
+    return ["service", service, "username", prefix + digest]
 
 
-def _keyring_attributes() -> list[str]:
-    # Codex's Linux direct keyring backend uses keyring-rs/Secret Service.
-    return ["service", "Codex Auth", "username", _keyring_account_key()]
+def keyring_config() -> tuple[str, str]:
+    config = root_home() / "config.toml"
+    parsed = tomllib.loads(config.read_text("utf-8")) if config.exists() else {}
+    backend = parsed.get("auth_keyring_backend_kind", "direct")
+    if backend not in ("direct", "secrets"):
+        raise CxaError("Unsupported Codex auth_keyring_backend_kind. Expected 'direct' or 'secrets'.")
+    return parsed.get(CONF_KEY, "unset"), backend
 
 
-def _secret_tool(*args: str, stdin=None) -> subprocess.CompletedProcess:
+def _secret_tool(*args: str, env: dict[str, str], stdin=subprocess.DEVNULL) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
             ["secret-tool", *args], stdin=stdin, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, timeout=30,
+            stderr=subprocess.PIPE, env=env, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CxaError(f"OS keyring operation failed: {type(exc).__name__}") from exc
@@ -197,16 +419,6 @@ def migrate_auth_json() -> None:
         if parsed.get("auth_keyring_backend_kind", "direct") != "direct":
             raise CxaError("Migration supports only Codex's native Linux direct keyring backend")
 
-    # An existing keyring entry might represent a different account. Never overwrite.
-    lookup = _secret_tool("lookup", *_keyring_attributes())
-    # libsecret returns status 1 with no stderr if a key does not exist;
-    # failure to contact the service also returns 1, but reports stderr.
-    if lookup.returncode not in (0, 1) or lookup.stderr or (lookup.returncode == 0 and not lookup.stdout):
-        raise CxaError("Cannot inspect the OS keyring (is it unlocked?). "
-                       "Original auth.json was not changed.")
-    existing_keyring_secret = lookup.stdout  # Never log or write this secret.
-    del lookup
-
     # Open without following links; reject suspicious ownership or non-regular files.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -221,7 +433,19 @@ def migrate_auth_json() -> None:
                            "and retry; no credentials were copied.")
         if info.st_size == 0 or info.st_size > 1024 * 1024:
             raise CxaError("Unexpected auth.json size; refusing migration")
-        if not _codex_auth_status("file"):
+
+        attributes = _keyring_attributes(root_home())
+        keyring = LinuxKeyring(_auth_environment())
+        entry = keyring.prepare(attributes, migration=True)
+        # An existing keyring entry might represent a different account. Never overwrite.
+        lookup = _secret_tool("lookup", *attributes, env=keyring.env)
+        # libsecret returns 1 with empty stderr for a missing entry.
+        if lookup.returncode != (0 if entry.present else 1) or lookup.stderr or (entry.present and not lookup.stdout):
+            raise CxaError("Codex credentials could not be read from the OS keyring. "
+                           "Original auth.json was not changed.")
+        existing_keyring_secret = lookup.stdout  # Never log or write this secret.
+        del lookup
+        if not _codex_auth_status("file", keyring.env):
             raise CxaError("Codex cannot verify the existing file login. "
                            "Original auth.json was not changed.")
         # If an earlier migration was interrupted, allow retry only when
@@ -238,17 +462,17 @@ def migrate_auth_json() -> None:
             if not existing_keyring_secret:
                 source.seek(0)
                 print("Moving existing Codex login into native Linux keyring...", flush=True)
-                saved = _secret_tool("store", "--label=Codex Auth", *_keyring_attributes(), stdin=source)
+                saved = _secret_tool("store", "--label=Codex Auth", *attributes, env=keyring.env, stdin=source)
                 if saved.returncode:
                     raise CxaError("OS keyring rejected the credentials; auth.json was preserved. "
                                    "Check that your desktop keyring is unlocked.")
                 created_keyring_entry = True
             # Codex must read this specific keyring entry with file fallback disabled.
-            if not _codex_auth_status("keyring"):
+            if not _codex_auth_status("keyring", keyring.env):
                 raise CxaError("Codex could not verify keyring-only login; "
                                "auth.json was preserved. Check your Codex version/backend.")
             _configure_keyring()
-            if not _codex_auth_status("keyring"):
+            if not _codex_auth_status("keyring", keyring.env):
                 raise CxaError("Keyring login failed after configuration change; "
                                "auth.json was preserved.")
             # Detect any unexpected concurrent credential refresh or replacement.
@@ -271,7 +495,7 @@ def migrate_auth_json() -> None:
                           file=sys.stderr)
                 if created_keyring_entry:
                     # Remove only the entry that *this invocation* created.
-                    cleanup = _secret_tool("clear", *_keyring_attributes())
+                    cleanup = _secret_tool("clear", *attributes, env=keyring.env)
                     if cleanup.returncode:
                         print("WARNING: Could not roll back new keyring entry.", file=sys.stderr)
             raise
@@ -363,15 +587,9 @@ def import_current(name: str) -> None:
             raise CxaError(f"Profile '{name}' already exists")
         if any(is_canonical_profile(other) for other in account_names()):
             raise CxaError("The canonical Codex login is already imported")
-        env = dict(os.environ)
-        env["CODEX_HOME"] = str(root_home())
-        env["CODEX_SQLITE_HOME"] = str(shared_sqlite_home())
-        env.pop("OPENAI_API_KEY", None)
-        check = subprocess.run([codex(), "login", "status"], env=env,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if check.returncode:
-            raise CxaError("No working native-keyring login found under ~/.codex. "
-                           "Nothing was imported; your existing Codex login was not changed.")
+        keyring, attributes, entry = prepare_keyring(_auth_environment())
+        require_login(stored_auth_status(keyring, attributes, entry), "the shared Codex home",
+                      "Sign in to the shared Codex home before importing it.")
         previous = account_names()
         home = setup_profile(name)
         atomic_write(home / CANONICAL_MARKER, b'{"use_canonical_home": true}\n')
@@ -466,15 +684,57 @@ def environment(name: str) -> dict[str, str]:
         raise CxaError(f"Unknown profile: {name}")
     validate_config()
     link_shared(profile)
-    home = account_home(name)
-    env = dict(os.environ)
     # The canonical account retains its original keyring key, which Codex
     # derives from CODEX_HOME. No OAuth token is read or copied by cam.
-    env["CODEX_HOME"] = str(home)
-    env["CODEX_SQLITE_HOME"] = str(shared_sqlite_home())
-    # Avoid accidental API-key override of the stored ChatGPT account.
-    env.pop("OPENAI_API_KEY", None)
-    return env
+    return _auth_environment(account_home(name))
+
+
+def prepare_keyring(env: dict[str, str], profile: str | None = None) -> tuple[LinuxKeyring, list[str], KeyringEntry]:
+    _, backend = keyring_config()
+    attributes = _keyring_attributes(Path(env["CODEX_HOME"]), backend)
+    keyring = LinuxKeyring(env)
+    return keyring, attributes, keyring.prepare(attributes, profile=profile)
+
+
+def stored_auth_status(keyring: LinuxKeyring, attributes: list[str], entry: KeyringEntry) -> str:
+    """Use Codex to read auth without displaying its output or initiating login."""
+    if not entry.present:
+        return "missing"
+    if entry.locked:
+        raise CxaError("Keyring is locked. Run 'cam keyring unlock' for this profile.")
+    try:
+        result = subprocess.run([codex(), "login", "status"], env=keyring.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CxaError("Could not check the stored Codex credentials.") from exc
+    if result.returncode == 0:
+        return "readable"
+
+    # Preserve storage failures rather than treating Codex's generic exit 1 as logged out.
+    current = keyring.inspect(attributes)
+    output = (result.stderr + b"\n" + result.stdout).lower()
+    if current.locked or b"secret.error.islocked" in output or b"locked item" in output:
+        raise CxaError("Keyring locked while checking credentials. Unlock it and retry.")
+    if any(word in output for word in (b"expired", b"revoked", b"invalid_grant", b"refresh token was already used")):
+        return "expired"
+    if any(word in output for word in (b"deserialize", b"malformed", b"invalid credentials")):
+        return "invalid"
+    if not current.present or (b"not logged in" in output and b"failed to" not in output and b"error" not in output):
+        return "missing"
+    raise CxaError("Codex could not read credentials from secure storage. Run 'cam keyring doctor' for this profile.")
+
+
+def require_login(state: str, profile: str, next_step: str) -> None:
+    if state != "readable":
+        raise CxaError(f"Stored Codex login for {profile} is {state}. {next_step}")
+
+
+def prepare_profile(name: str) -> dict[str, str]:
+    ensure_no_plaintext(name)
+    keyring, attributes, entry = prepare_keyring(environment(name), name)
+    require_login(stored_auth_status(keyring, attributes, entry), repr(name),
+                  f"Run 'cam relogin {name} --device-auth' for SSH sign-in.")
+    return keyring.env
 
 
 def ensure_no_plaintext(name: str) -> None:
@@ -484,38 +744,45 @@ def ensure_no_plaintext(name: str) -> None:
             raise CxaError(f"FAIL CLOSED: unexpected plaintext auth.json: {path}; check managed Codex policy and remove it safely")
 
 
+def sign_in(name: str, keyring: LinuxKeyring, attributes: list[str], device_auth: bool) -> None:
+    keyring.prepare(attributes, profile=name)
+    command = [codex(), "login"] + (["--device-auth"] if device_auth else [])
+    result = subprocess.run(command, env=keyring.env)
+    ensure_no_plaintext(name)
+    if result.returncode:
+        if keyring.inspect(attributes).locked:
+            raise CxaError(f"Keyring locked during Codex sign-in. Run 'cam keyring unlock {name}' and retry.")
+        raise CxaError(f"Codex sign-in failed. See the Codex error above and run 'cam keyring doctor {name}'.")
+    entry = keyring.inspect(attributes)
+    require_login(stored_auth_status(keyring, attributes, entry), repr(name),
+                  "Codex did not confirm the new keyring login.")
+
+
 def login(name: str, device_auth: bool = False) -> None:
-    if name in account_names():
-        raise CxaError(f"Profile '{name}' already exists. Use 'cam relogin {name}' to reauthenticate it")
     with lock():
         previous = account_names()
         if name in previous:
-            raise CxaError(f"Profile '{name}' already exists")
-        home = setup_profile(name)
-        env = environment(name)
-        command = [codex(), "login"] + (["--device-auth"] if device_auth else [])
-        print(f"Signing in once for '{name}' with native keyring; no token files will be copied.", flush=True)
-        result = subprocess.run(command, env=env)
+            raise CxaError(f"Profile '{name}' already exists. Use 'cam relogin {name}' to reauthenticate it")
+        validate_config()
         ensure_no_plaintext(name)
-        if result.returncode:
-            raise CxaError("Login did not succeed; you can retry with 'cam relogin NAME'")
-        check = subprocess.run([codex(), "login", "status"], env=env)
-        if check.returncode:
-            raise CxaError("Codex did not confirm the keyring login; account not activated")
+        keyring, attributes, entry = prepare_keyring(_auth_environment(profile_home(name)))
+        stored_auth_status(keyring, attributes, entry)
+        setup_profile(name)
+        print(f"Signing in once for '{name}' with native keyring; no token files will be copied.", flush=True)
+        sign_in(name, keyring, attributes, device_auth)
         save_account_order(previous + [name])
         set_active(name)
         print(f"Saved account '{name}' in Codex's native OS keyring")
 
 
 def relogin(name: str, device_auth: bool = False) -> None:
-    if name not in account_names():
-        raise CxaError(f"Unknown account {name}")
     with lock():
-        env = environment(name)
-        result = subprocess.run([codex(), "login"] + (["--device-auth"] if device_auth else []), env=env)
+        if name not in account_names():
+            raise CxaError(f"Unknown account {name}")
         ensure_no_plaintext(name)
-        if result.returncode:
-            raise CxaError("Codex login failed")
+        keyring, attributes, entry = prepare_keyring(environment(name), name)
+        stored_auth_status(keyring, attributes, entry)
+        sign_in(name, keyring, attributes, device_auth)
 
 
 def switch(name: str | None = None) -> None:
@@ -529,7 +796,7 @@ def switch(name: str | None = None) -> None:
             name = names[(names.index(current) + 1) % len(names)] if current in names else names[0]
         elif name not in names:
             raise CxaError(f"Unknown account '{name}'; run 'cam add {name}'")
-        ensure_no_plaintext(name)
+        prepare_profile(name)
         set_active(name)
     print(f"Active account: {name}")
 
@@ -558,7 +825,12 @@ def remove_account(name: str, *, forget_login: bool = False) -> None:
         # Logging out, if explicitly requested, happens BEFORE archiving so
         # Codex can still locate its keyring identity using the old CODEX_HOME.
         if forget_login:
-            result = subprocess.run([codex(), 'logout'], env=environment(name))
+            env = environment(name)
+            keyring, _, _ = prepare_keyring(env, name)
+            if keyring_config()[1] == "secrets":
+                # The encrypted backend also removes any old direct auth on explicit logout.
+                keyring.prepare(_keyring_attributes(Path(env["CODEX_HOME"])), allow_no_collection=True, profile=name)
+            result = subprocess.run([codex(), 'logout'], env=keyring.env)
             if result.returncode != 0:
                 raise CxaError("Codex logout failed; account registration was not removed")
         retired_root = manager_home() / 'removed-accounts'
@@ -611,16 +883,34 @@ def newest_session(cwd: Path) -> str | None:
     return None
 
 
+def codex_launch_flags(executable: str, arguments: list[str], env: dict[str, str]) -> list[str]:
+    for argument in arguments:
+        if argument == "--":
+            break
+        if argument in ("--no-daemon", "--remote", "app-server", "remote-control") or argument.startswith("--remote="):
+            return []
+
+    # A shared app server can keep stale auth after Codex CLI login. Use an
+    # embedded server so the launcher and the preflight read the same profile.
+    # Older Codex versions may not recognize the flag.
+    try:
+        result = subprocess.run([executable, "--help"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if result.returncode == 0 and re.search(rb"(?m)^\s*--no-daemon(?:\s|$)", result.stdout):
+        return ["--no-daemon"]
+    return []
+
+
 def run(kind: str, arguments: list[str]) -> int:
     with lock():
         name = get_active()
         if name is None:
             raise CxaError("No account selected. Run 'cam add NAME' first")
-        ensure_no_plaintext(name)
-        env = environment(name)
-        command = [codex()]
+        env = prepare_profile(name)
+        executable = codex()
         if kind == "resume":
-            command.append("resume")
             if not arguments:
                 session = newest_session(Path.cwd())
                 if session:
@@ -628,7 +918,8 @@ def run(kind: str, arguments: list[str]) -> int:
                 else:
                     # Native --last behavior if the shared record has no matching cwd.
                     arguments = ["--last"]
-        command += arguments
+            arguments = ["resume", *arguments]
+        command = [executable, *codex_launch_flags(executable, arguments, env), *arguments]
         print(f"Codex profile: {name}", flush=True)
         result = subprocess.run(command, env=env)
         ensure_no_plaintext(name)
@@ -659,6 +950,71 @@ def doctor() -> None:
     else:
         print("No plaintext auth.json files found at managed locations")
     print("OS keyring security still requires a trusted, malware-free user session.")
+
+
+def keyring_command(action: str, name: str | None) -> int:
+    name = name or get_active()
+    if name is not None and name not in account_names():
+        raise CxaError(f"Unknown account '{name}'. Use 'cam list'.")
+    home = root_home() if name is None else account_home(name)
+    profile = "shared Codex home" if name is None else name
+    mode, backend = keyring_config()
+    attributes = _keyring_attributes(home, backend)
+    env = _auth_environment(home)
+    if action == "unlock":
+        with lock():
+            keyring = LinuxKeyring(env)
+            keyring.prepare(attributes, profile=name)
+        print(f"Keyring accessible for {profile}.")
+        return 0
+
+    print(f"Profile: {profile}")
+    print(f"Credential backend: {mode} ({backend})")
+    if action == "doctor":
+        print(f"SSH session: {'yes' if env.get('SSH_CONNECTION') else 'no'}")
+        print(f"Graphical session: {'yes' if env.get('DISPLAY') or env.get('WAYLAND_DISPLAY') else 'no'}")
+        print(f"Interactive terminal: {'yes' if sys.stdin.isatty() else 'no'}")
+        print(f"D-Bus session address: {'set' if env.get('DBUS_SESSION_BUS_ADDRESS') else 'using the user bus if available'}")
+        for tool in ("busctl", "codex", "gnome-keyring-daemon", "secret-tool"):
+            print(f"{tool}: {'found' if shutil.which(tool) else 'not found'}")
+
+    try:
+        keyring = LinuxKeyring(env, activate=False)
+    except CxaError:
+        print("Secret Service: unavailable")
+        raise
+    print("Secret Service: available")
+    print(f"Provider: {keyring.provider}")
+    default = keyring.default_collection()
+    print(f"Default collection: {default if default != '/' else 'unset'}")
+    if action == "doctor" and keyring.provider == "gnome-keyring-daemon":
+        try:
+            keyring._gnome_python()
+        except CxaError as exc:
+            print(f"Terminal unlock: {exc}")
+        else:
+            print("Terminal unlock: GNOME Keyring support available")
+        if default.endswith("/session"):
+            print("The default Session collection is temporary. New credentials can disappear when the provider exits.")
+
+    entry = keyring.inspect(attributes, allow_no_collection=True)
+    print(f"Relevant collection: {entry.collection if entry.collection != '/' else 'none'}")
+    if entry.collection != "/":
+        print(f"Collection lock status: {'locked' if entry.collection_locked else 'unlocked'}")
+    print(f"Credential item: {'locked' if entry.item_locked else 'found' if entry.present else 'missing'}")
+    if mode != "keyring":
+        raise CxaError("Codex credential backend must be 'keyring'. See 'cam init --help'.")
+    if entry.collection == "/":
+        raise CxaError("Select an existing default collection in the Secret Service provider.")
+    if entry.locked:
+        unlock = f"cam keyring unlock {name}" if name else "cam keyring unlock"
+        print("Stored Codex credentials: inaccessible while the keyring is locked")
+        raise CxaError(f"Keyring is locked. Run '{unlock}' from an interactive terminal.")
+    if os.path.lexists(home / "auth.json"):
+        raise CxaError("A file-backed auth.json exists. Review 'cam migrate-auth --help' before changing credentials.")
+    state = stored_auth_status(keyring, attributes, entry)
+    print(f"Stored Codex credentials: {state}")
+    return 0 if state == "readable" else 1
 
 
 # --- Backup / restore implementation ---
@@ -1062,37 +1418,92 @@ def restore(archive_path: Path, *, dry_run: bool = False) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="cam", description="Codex multi-account switcher using native OS keyring")
-    subs = parser.add_subparsers(dest="action", required=True)
-    subs.add_parser("init", help="Initialize keyring; automatically migrate an existing auth.json")
-    subs.add_parser("migrate-auth", help="Migrate existing auth.json to native keyring without signing in")
-    for name in ("add", "relogin"):
-        p = subs.add_parser(name)
-        p.add_argument("name")
-        p.add_argument("--device-auth", action="store_true")
-    p = subs.add_parser("import-current", help="Adopt the existing native-keyring login under ~/.codex")
-    p.add_argument("name")
-    p = subs.add_parser("switch", help="Switch to NAME, or rotate to the next registered account")
-    p.add_argument("name", nargs="?", help="Account name (omit to cycle through accounts)")
-    p.add_argument("--resume", action="store_true")
-    p = subs.add_parser("remove", help="Unregister an account without deleting shared sessions")
-    p.add_argument("name")
+    parser = argparse.ArgumentParser(
+        prog="cam",
+        description="Codex multi-account manager for Linux with keyring-backed logins.",
+        epilog="""Examples:
+  cam relogin work --device-auth   Sign in again over SSH
+  cam switch work --resume        Switch accounts and resume a session
+  cam backup --encrypt            Create an encrypted backup
+
+Use 'cam help COMMAND' or 'cam COMMAND --help' for command options.
+The command 'codex-account-manager' is an alias for 'cam'.""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    subs = parser.add_subparsers(dest="action", title="commands", metavar="COMMAND", required=True)
+
+    def command(name: str, summary: str, **kwargs) -> argparse.ArgumentParser:
+        return subs.add_parser(name, help=summary, description=f"{summary}.", **kwargs)
+
+    command("init", "Set up the OS keyring and migrate any existing auth.json")
+    command("migrate-auth", "Move an existing auth.json login into the keyring")
+    p = command("import-current", "Register the existing Codex login under ~/.codex")
+    p.add_argument("name", metavar="NAME", help="Name to register for the existing login")
+
+    device_auth_setup = ("Device-code sign-in requires device code login to be enabled in ChatGPT security "
+                         "settings or workspace permissions. The Linux keyring must be available and unlocked.")
+    new_name_help = ("New profile name (1-48 letters, digits, underscores or hyphens, "
+                     "starting with a letter or digit)")
+    for name, summary, name_help in (
+        ("add", "Register an account and sign in", new_name_help),
+        ("relogin", "Sign in again to a registered account", "Existing profile name (see 'cam list')"),
+    ):
+        p = command(name, summary, epilog=device_auth_setup)
+        p.add_argument("name", metavar="NAME", help=name_help)
+        p.add_argument("--device-auth", action="store_true",
+                       help="Use a one-time code for headless or SSH sign-in. Enter it in a browser on another "
+                            "device. The default uses local browser sign-in.")
+
+    p = command("switch", "Select an account or rotate to the next one")
+    p.add_argument("name", metavar="NAME", nargs="?",
+                   help="Account to select (omit to cycle in registration order)")
+    p.add_argument("--resume", action="store_true", help="Resume the latest project session after switching")
+    p = command("remove", "Unregister an account and preserve its profile files")
+    p.add_argument("name", metavar="NAME", help="Profile to unregister (see 'cam list')")
     p.add_argument("--forget-login", action="store_true",
-                   help="Also run native Codex logout for a managed (not imported) profile")
-    subs.add_parser("list")
-    subs.add_parser("doctor")
-    bp = subs.add_parser("backup", help="Back up Codex state to ZIP (credentials excluded)")
-    bp.add_argument("file", nargs="?", help="Destination .zip or .zip.gpg")
-    bp.add_argument("--encrypt", action="store_true", help="Encrypt ZIP using GnuPG AES-256")
-    bp.add_argument("--overwrite", action="store_true", help="Replace an existing backup")
-    rp = subs.add_parser("restore", help="Restore Codex state from ZIP or encrypted ZIP")
-    rp.add_argument("file", help="Backup ZIP file to restore")
-    rp.add_argument("--dry-run", action="store_true", help="Verify ZIP and list destinations without modifying anything")
-    subs.add_parser("run")
-    subs.add_parser("resume")
+                   help="Also sign out of the Codex keyring (profiles created with 'cam add' only)")
+    command("list", "List accounts in rotation order (* marks the active one)")
+    command("doctor", "Check profile settings and look for plaintext auth")
+
+    p = command("keyring", "Inspect or unlock the Linux keyring")
+    keyring_subs = p.add_subparsers(dest="keyring_action", title="commands", metavar="COMMAND", required=True)
+    for name, summary in (
+        ("status", "Report credential storage, collection and login status"),
+        ("unlock", "Unlock the relevant collection without signing in to Codex"),
+        ("doctor", "Diagnose Secret Service, SSH and storage configuration"),
+    ):
+        child = keyring_subs.add_parser(name, help=summary, description=f"{summary}.")
+        child.add_argument("name", metavar="NAME", nargs="?",
+                           help="Profile to check (defaults to the active profile or shared Codex home)")
+
+    command("run", "Run Codex with the active account", usage="%(prog)s [-h] [CODEX_ARGS ...]",
+            epilog="Pass Codex commands and options after 'cam run'. See 'codex --help' for those options.")
+    command("resume", "Resume a Codex session with the active account",
+            usage="%(prog)s [-h] [SESSION_ID] [CODEX_RESUME_ARGS ...]",
+            epilog="With no arguments, resume the newest session for this project or fall back to Codex's "
+                   "--last. Pass a session ID or options listed in 'codex resume --help'.")
+
+    p = command("backup", "Back up Codex data and profiles to a ZIP",
+                epilog="The archive excludes login credentials. Exit Codex before creating a backup.")
+    p.add_argument("file", metavar="FILE", nargs="?",
+                   help="Output path. Defaults to codex-backup-YYYYMMDD-HHMMSS.zip, with .gpg added for encryption.")
+    p.add_argument("--encrypt", action="store_true", help="Encrypt the backup with GnuPG and a passphrase (AES-256)")
+    p.add_argument("--overwrite", action="store_true", help="Replace an existing backup file")
+    p = command("restore", "Restore Codex data and profiles from a backup",
+                epilog="Exit Codex before restoring. Use 'cam relogin NAME' to sign in after moving to a new host.")
+    p.add_argument("file", metavar="FILE", help="Backup ZIP or GnuPG-encrypted ZIP to restore")
+    p.add_argument("--dry-run", action="store_true", help="Validate the backup and preview restore paths")
+
+    p = command("help", "Show help for cam or a specific command")
+    p.add_argument("command", metavar="COMMAND", nargs="?", choices=subs.choices,
+                   help="Command to look up (omit for the command list)")
     args, trailing = parser.parse_known_args(argv)
     if trailing and args.action not in ("run", "resume"):
         parser.error("unexpected arguments: " + " ".join(trailing))
+    if args.action == "help":
+        target = parser if args.command is None else subs.choices[args.command]
+        target.print_help()
+        return 0
     try:
         if sys.platform != "linux":
             raise CxaError("Linux only")
@@ -1121,6 +1532,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(("* " if n == get_active() else "  ") + n for n in account_names()))
         elif args.action == "doctor":
             doctor()
+        elif args.action == "keyring":
+            return keyring_command(args.keyring_action, args.name)
         elif args.action == "backup":
             suffix = ".zip.gpg" if args.encrypt else ".zip"
             default = f"codex-backup-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}{suffix}"
