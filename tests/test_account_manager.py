@@ -106,6 +106,9 @@ else:
     method = args[4]
     if method == 'NameHasOwner' and os.environ.get('TEST_DBUS_UNAVAILABLE'):
         sys.exit(1)
+    provider_stopped = os.environ.get('TEST_PROVIDER_STOPPED')
+    if method == 'ReadAlias' and args[1] == 'org.freedesktop.secrets' and '--auto-start=yes' not in sys.argv:
+        sys.exit(1)
     if method == 'SearchItems':
         attributes = dict(zip(args[7::2], args[8::2]))
         homes_file = pathlib.Path(os.environ['TEST_KEYRING_HOMES'])
@@ -120,8 +123,9 @@ else:
         items = [collection + '/1'] if found else []
         result = ('aoao', [[], items] if locked else [items, []])
     else:
-        result = {'NameHasOwner': ('b', [not os.environ.get('TEST_PROVIDER_MISSING')]),
-                  'ListActivatableNames': ('as', [[]]), 'GetNameOwner': ('s', [':1.17']),
+        result = {'NameHasOwner': ('b', [not (provider_stopped or os.environ.get('TEST_PROVIDER_MISSING'))]),
+                  'ListActivatableNames': ('as', [['org.freedesktop.secrets'] if provider_stopped else []]),
+                  'GetNameOwner': ('s', [':1.17']),
                   'GetConnectionUnixProcessID': ('u', [os.getpid()]), 'ReadAlias': ('o', [default])}[method]
 print(json.dumps({'type': result[0], 'data': result[1]}))
 ''')
@@ -353,6 +357,15 @@ print(json.dumps({'type': result[0], 'data': result[1]}))
             with self.subTest(args=args):
                 self.cmd(*args)
                 self.assertEqual(self.events()[-1]['cmd'], list(args[1:]))
+
+    def test_run_activates_installed_secret_service(self):
+        self.cmd('init')
+        self.cmd('add', 'first')
+        self.env['TEST_PROVIDER_STOPPED'] = '1'
+        doctor = self.cmd('keyring', 'doctor', success=False)
+        self.assertIn('installed but stopped', doctor.stderr)
+        self.cmd('run', '--version')
+        self.assertEqual(self.events()[-1]['cmd'], ['--version'])
 
     def test_missing_provider_and_session_are_reported_separately(self):
         self.cmd('init')

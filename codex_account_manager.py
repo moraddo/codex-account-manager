@@ -92,7 +92,8 @@ except dbus.DBusException as exc:
         except CxaError as exc:
             raise CxaError("D-Bus user session unavailable. Check the session bus and run 'cam keyring doctor'.") from exc
         if not running:
-            activatable = self.NAME in self._bus_call("ListActivatableNames", expect="as")
+            names, = self._bus_call("ListActivatableNames", expect="as")
+            activatable = self.NAME in names
             if not activate or not activatable:
                 detail = "installed but stopped" if activatable else "no provider installed on this session bus"
                 raise CxaError(f"Secret Service unavailable ({detail}). Check 'cam keyring doctor'.")
