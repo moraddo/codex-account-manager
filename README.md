@@ -38,6 +38,27 @@ The installer creates `~/.local/bin/cam` and `~/.local/bin/codex-account-manager
 
 To migrate separately, run `cam migrate-auth`. It is safe to run when there is no file-backed login; it then makes no changes.
 
+### Move Codex to another NVM Node.js version
+
+```bash
+cam migrate nvm              # Check NVM and the Node.js version on PATH
+cam migrate 26               # Also accepts: cam migrate nvm 26
+nvm use 26                   # Activate Node.js 26 in this shell
+```
+
+Run the migration from a shell where your current `codex` is on `PATH`. CAM
+installs the target Node.js with NVM if needed, copies the installed
+`@openai/codex` npm package and its native executable, and checks that the
+same Codex version launches under the target Node.js. The copied CLI works
+independently of the source Node.js installation. A standalone Codex that
+already works in the target environment is reused. If the target already has
+a different Codex version, CAM reports the conflict and preserves that install.
+
+The target Codex uses the same local sessions, configuration, CAM profiles, and
+Linux keyring entries. Existing logins carry over on the same machine. CAM
+prints the exact `nvm use` command for the version it prepared. NVM is located
+using `NVM_DIR`, or its standard install directory if that variable is unset.
+
 ## Usage
 
 Run `cam --help` for the command list and examples. Use `cam help COMMAND` or
@@ -138,6 +159,8 @@ Other commands:
 | --- | --- |
 | `cam init` | Configure keyring and migrate an existing `auth.json`, if present |
 | `cam migrate-auth` | Migrate existing file-backed login to keyring without signing in |
+| `cam migrate nvm` | Check NVM and report the active Node.js version |
+| `cam migrate VERSION` | Transfer the installed Codex CLI to another NVM Node.js version, with the same sessions and logins |
 | `cam import-current NAME` | Import the current login, migrating file-backed auth if necessary |
 | `cam add NAME` | Create an account profile and sign in |
 | `cam relogin NAME` | Sign in again if an account's login expires or is revoked |

@@ -679,6 +679,154 @@ def codex() -> str:
     return path
 
 
+def cli_version(executable: Path, env: dict[str, str]) -> str:
+    try:
+        result = subprocess.run([executable, "--version"], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CxaError(f"Unable to run {executable} --version: {exc}") from exc
+    version = result.stdout.strip()
+    if result.returncode or not version:
+        raise CxaError(f"{executable} --version failed (exit {result.returncode})")
+    return version
+
+
+def nvm_call(directory: Path, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash")
+    if not bash:
+        raise CxaError("Bash is required to load nvm.sh")
+    env = dict(os.environ, NVM_DIR=str(directory), NVM_SYMLINK_CURRENT="false")
+    env.pop("BASH_ENV", None)
+    return subprocess.run(
+        [bash, "--noprofile", "--norc", "-c",
+         '. "$NVM_DIR/nvm.sh" --no-use || exit\n' + script, "cam migrate", *arguments],
+        env=env, text=True, stdout=subprocess.PIPE,
+    )
+
+
+def codex_npm_package(executable: Path) -> tuple[Path, Path, dict] | None:
+    launcher = executable.resolve()
+    for package in launcher.parents:
+        if (package.parent.name, package.name) != ("@openai", "codex"):
+            continue
+        manifest_path = package / "package.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            relative = launcher.relative_to(package)
+            if manifest.get("name") == "@openai/codex" and manifest.get("bin", {}).get("codex") == relative.as_posix():
+                return package, relative, manifest
+    return None
+
+
+def copy_codex_package(
+    source: Path, launcher: Path, manifest: dict, destination: Path, version: str, env: dict[str, str],
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cam-codex-", dir=destination.parent) as tmp:
+        staged = Path(tmp) / "codex"
+        shutil.copytree(source, staged, symlinks=True)
+        # npm can put the native platform package beside the launcher package.
+        # Keep it inside the copy so it travels with Codex on future migrations.
+        for name in manifest.get("optionalDependencies", {}):
+            if not re.fullmatch(r"@openai/codex-[a-z0-9-]+", name):
+                continue
+            nested = staged / "node_modules" / name
+            hoisted = source.parent / name.split("/")[-1]
+            if hoisted.is_dir() and not os.path.lexists(nested):
+                shutil.copytree(hoisted, nested, symlinks=True)
+        for item in staged.rglob("*"):
+            if item.is_symlink() and (item.readlink().is_absolute() or not item.resolve().is_relative_to(staged)):
+                raise CxaError(f"Codex package contains a symlink outside the install: {item.relative_to(staged)}")
+        if cli_version(staged / launcher, env) != version:
+            raise CxaError(f"The copied Codex did not report {version} with the target Node.js")
+        staged.rename(destination)
+
+
+def migrate_codex_to_nvm(directory: Path, selector: str) -> None:
+    source = Path(codex()).absolute()
+    source_version = cli_version(source, os.environ)
+    # Serialize migrations without taking the account lock or opening profile files.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise CxaError("Another CAM migration is using this NVM installation") from exc
+        result = nvm_call(directory, r"""
+if ! nvm which "$1" >/dev/null 2>&1; then
+    nvm install --skip-default-packages "$1" >&2 || exit
+fi
+nvm use --silent "$1" >&2 || exit
+printf '%s\0%s\0' "$NVM_BIN" "$PATH"
+""", selector)
+        details = result.stdout.split("\0")
+        if result.returncode or len(details) != 3 or details[-1]:
+            raise CxaError(f"NVM could not prepare Node.js {selector}")
+        bin_path, path, _ = details
+        target_bin = Path(bin_path).resolve()
+        if not bin_path or not target_bin.is_relative_to(directory) or target_bin.name != "bin":
+            raise CxaError(f"NVM did not select a managed Node.js installation for {selector}")
+        active_node = shutil.which("node", path=path)
+        if not active_node or Path(active_node).resolve() != (target_bin / "node").resolve():
+            raise CxaError(f"Node.js at {target_bin / 'node'} is shadowed on PATH after 'nvm use'")
+        env = dict(os.environ, PATH=path, NVM_BIN=str(target_bin))
+        env.pop("NODE_PATH", None)
+        env.pop("NODE_OPTIONS", None)
+        target_version = cli_version(target_bin / "node", env)
+        if target_version != target_bin.parent.name or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", target_version):
+            raise CxaError(f"Unexpected Node.js version from {target_bin / 'node'}")
+
+        target = target_bin / "codex"
+        if os.path.lexists(target):
+            existing = cli_version(target, env)
+            if existing != source_version:
+                raise CxaError(f"{target} already has {existing}; remove it from the target to migrate {source_version}")
+            resolved = target.resolve()
+            if resolved.is_relative_to(directory) and not resolved.is_relative_to(target_bin.parent):
+                raise CxaError(f"{target} points to a different NVM version")
+        elif package := codex_npm_package(source):
+            root, launcher, manifest = package
+            destination = target_bin.parent / "lib/node_modules/@openai/codex"
+            if os.path.lexists(destination):
+                if destination.is_symlink() or cli_version(destination / launcher, env) != source_version:
+                    raise CxaError(f"An existing Codex package conflicts with this migration at {destination}")
+            else:
+                copy_codex_package(root, launcher, manifest, destination, source_version, env)
+            target.symlink_to(os.path.relpath(destination / launcher, target_bin))
+        else:
+            shared = shutil.which("codex", path=path)
+            if (not shared or Path(shared).resolve() != source.resolve()
+                    or source.resolve().is_relative_to(directory) or cli_version(Path(shared), env) != source_version):
+                raise CxaError("Cannot transfer this Codex install. The Codex on PATH must be the @openai/codex "
+                               "npm package or a standalone Codex available with the target Node.js.")
+
+        print(f"{source_version} is ready with Node.js {target_version}.")
+        print("Codex will use the same local sessions, configuration, and saved logins.")
+        print(f"Activate it in your shell with: nvm use {target_version}")
+    finally:
+        os.close(fd)
+
+
+def migrate_nvm(version: str | None) -> None:
+    node = shutil.which("node")
+    current = cli_version(Path(node), os.environ) if node else "(none on PATH)"
+    print(f"Current Node.js: {current}", flush=True)
+    config = os.environ.get("XDG_CONFIG_HOME")
+    default = Path(config) / "nvm" if config else Path.home() / ".nvm"
+    directory = Path(os.environ.get("NVM_DIR") or default).expanduser().resolve()
+    if not (directory / "nvm.sh").is_file():
+        raise CxaError(f"NVM is unavailable: {directory / 'nvm.sh'} was not found. Set NVM_DIR to your NVM installation.")
+    result = nvm_call(directory, "nvm --version")
+    if result.returncode or not result.stdout.strip():
+        raise CxaError(f"Unable to load NVM from {directory / 'nvm.sh'}")
+    print(f"NVM: {result.stdout.strip()} ({directory})", flush=True)
+    if version is not None:
+        if not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){0,2}", version):
+            raise CxaError(f"Invalid Node.js version {version!r}. Use a version such as 26, 26.1 or v26.1.0.")
+        migrate_codex_to_nvm(directory, version)
+
+
 def environment(name: str) -> dict[str, str]:
     profile = profile_home(name)
     if not profile.is_dir() or profile.is_symlink():
@@ -1425,6 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
         epilog="""Examples:
   cam relogin work --device-auth   Sign in again over SSH
   cam switch work --resume        Switch accounts and resume a session
+  cam migrate 26                  Transfer Codex to NVM's Node.js 26
   cam backup --encrypt            Create an encrypted backup
 
 Use 'cam help COMMAND' or 'cam COMMAND --help' for command options.
@@ -1438,6 +1587,11 @@ The command 'codex-account-manager' is an alias for 'cam'.""",
 
     command("init", "Set up the OS keyring and migrate any existing auth.json")
     command("migrate-auth", "Move an existing auth.json login into the keyring")
+    p = command("migrate", "Check NVM or transfer Codex to a Node.js version",
+                usage="%(prog)s nvm [VERSION] | %(prog)s VERSION")
+    p.add_argument("target", metavar="nvm|VERSION", help="Use 'nvm' to check NVM and the active Node.js, "
+                   "or specify a target Node.js version")
+    p.add_argument("version", metavar="VERSION", nargs="?", help="Target Node.js version after 'nvm'")
     p = command("import-current", "Register the existing Codex login under ~/.codex")
     p.add_argument("name", metavar="NAME", help="Name to register for the existing login")
 
@@ -1517,6 +1671,10 @@ The command 'codex-account-manager' is an alias for 'cam'.""",
                     migrate_auth_json()
                 else:
                     print("No auth.json found; nothing to migrate.")
+        elif args.action == "migrate":
+            if args.target != "nvm" and args.version is not None:
+                subs.choices["migrate"].error("specify one target Node.js version")
+            migrate_nvm(args.version if args.target == "nvm" else args.target)
         elif args.action == "add":
             login(args.name, args.device_auth)
         elif args.action == "import-current":
